@@ -56,6 +56,32 @@ ok('storage-report ok when recent backup exists', withBk.status === 0, 'status='
 let withBkJson = null;
 try { withBkJson = JSON.parse(withBk.stdout); } catch (_) {}
 ok('storage-report backup found', !!withBkJson && withBkJson.backup.found === true, '');
+ok('storage-report includes disk free', !!withBkJson && !!withBkJson.disk && typeof withBkJson.disk.freeBytes === 'number', JSON.stringify(withBkJson && withBkJson.disk));
+ok('storage-report includes backup count/total', !!withBkJson && withBkJson.backup.count === 1 && withBkJson.backup.totalBytes > 0, '');
+
+// ---- 2b) 新增：磁盘余量 / 备份总量告警（2026-12-16）----
+const lowDisk = run('.deploy-tools/storage-report.js', [], {
+  CHM_SITE_DIR: site,
+  CHM_DATA_DIR: data,
+  CHM_BACKUP_DIR: backup,
+  ALERT_DISK_FREE_BYTES: '999999999999999',
+  REPORT_JSON: '1',
+});
+let lowDiskJson = null;
+try { lowDiskJson = JSON.parse(lowDisk.stdout); } catch (_) {}
+ok('low-disk alert exits 1', lowDisk.status === 1, 'status=' + lowDisk.status);
+ok('low-disk alert text mentions 磁盘剩余', !!lowDiskJson && lowDiskJson.alerts.some((a) => a.indexOf('磁盘剩余') !== -1), '');
+const bigBackup = run('.deploy-tools/storage-report.js', [], {
+  CHM_SITE_DIR: site,
+  CHM_DATA_DIR: data,
+  CHM_BACKUP_DIR: backup,
+  ALERT_BACKUP_TOTAL_BYTES: '1',
+  REPORT_JSON: '1',
+});
+let bigBackupJson = null;
+try { bigBackupJson = JSON.parse(bigBackup.stdout); } catch (_) {}
+ok('backup-total alert exits 1', bigBackup.status === 1, 'status=' + bigBackup.status);
+ok('backup-total alert text mentions 备份目录', !!bigBackupJson && bigBackupJson.alerts.some((a) => a.indexOf('备份目录') !== -1), '');
 
 // ---- 3) backup-snapshot：真实 SQLite 快照一致性 ----
 const dbFile = path.join(data, 'real.db');

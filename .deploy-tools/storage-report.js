@@ -23,6 +23,9 @@ const ALERT_DATA = Number(process.env.ALERT_DATA_BYTES || 5 * 1024 * 1024 * 1024
 const ALERT_TOTAL = Number(process.env.ALERT_TOTAL_BYTES || 9 * 1024 * 1024 * 1024);
 const ALERT_DB = Number(process.env.ALERT_DB_BYTES || 1 * 1024 * 1024 * 1024);
 const ALERT_BACKUP_HOURS = Number(process.env.ALERT_BACKUP_HOURS || 36);
+// 2026-12-16：磁盘余量 + 备份目录总量（此前只看 site+data，14 份 23.99GB 备份把 40GB 盘吃到 99% 仍全绿）
+const ALERT_DISK_FREE = Number(process.env.ALERT_DISK_FREE_BYTES || 4 * 1024 * 1024 * 1024);
+const ALERT_BACKUP_TOTAL = Number(process.env.ALERT_BACKUP_TOTAL_BYTES || 20 * 1024 * 1024 * 1024);
 
 function formatBytes(b) {
   b = Number(b) || 0;
@@ -48,23 +51,43 @@ function dirSize(dir) {
 }
 
 function newestBackup() {
-  if (!BACKUP_DIR || !fs.existsSync(BACKUP_DIR)) return { found: false, file: null, ageHours: null };
+  const none = { found: false, file: null, ageHours: null, count: 0, totalBytes: 0 };
+  if (!BACKUP_DIR || !fs.existsSync(BACKUP_DIR)) return none;
   let best = null;
+  let count = 0;
+  let totalBytes = 0;
   try {
     for (const name of fs.readdirSync(BACKUP_DIR)) {
       if (!/^chm-web-.*\.tar\.gz$/.test(name)) continue;
       const p = path.join(BACKUP_DIR, name);
       let st = null;
       try { st = fs.statSync(p); } catch (_) { continue; }
+      count++;
+      totalBytes += st.size;
       if (!best || st.mtimeMs > best.mtimeMs) best = { path: p, mtimeMs: st.mtimeMs };
     }
   } catch (_) {}
-  if (!best) return { found: false, file: null, ageHours: null };
+  if (!best) return { ...none, count, totalBytes };
   return {
     found: true,
     file: best.path,
     ageHours: (Date.now() - best.mtimeMs) / 3600000,
+    count,
+    totalBytes,
   };
+}
+
+function diskUsage() {
+  // 真实文件系统的剩余空间（此前完全没测这一层，备份把盘写满也发现不了）
+  const target = BACKUP_DIR && fs.existsSync(BACKUP_DIR) ? BACKUP_DIR : (fs.existsSync(DATA) ? DATA : process.cwd());
+  try {
+    const st = fs.statfsSync(target);
+    const totalBytes = Number(st.blocks) * Number(st.bsize);
+    const freeBytes = Number(st.bavail) * Number(st.bsize);
+    return { path: target, totalBytes, freeBytes, usedPercent: totalBytes ? Math.round((1 - freeBytes / totalBytes) * 1000) / 10 : null };
+  } catch (e) {
+    return { path: target, totalBytes: 0, freeBytes: null, usedPercent: null, error: String(e.message || e) };
+  }
 }
 
 const stats = {
@@ -72,7 +95,8 @@ const stats = {
   site: { dir: SITE, exists: fs.existsSync(SITE), bytes: 0 },
   data: { dir: DATA, exists: fs.existsSync(DATA), bytes: 0 },
   db: { file: null, bytes: 0, walBytes: 0 },
-  backup: { found: false, file: null, ageHours: null },
+  backup: { found: false, file: null, ageHours: null, count: 0, totalBytes: 0 },
+  disk: { path: null, totalBytes: 0, freeBytes: null, usedPercent: null },
   totalBytes: 0,
   thresholds: {
     siteBytes: ALERT_SITE,
@@ -80,6 +104,8 @@ const stats = {
     totalBytes: ALERT_TOTAL,
     dbBytes: ALERT_DB,
     backupHours: ALERT_BACKUP_HOURS,
+    diskFreeBytes: ALERT_DISK_FREE,
+    backupTotalBytes: ALERT_BACKUP_TOTAL,
   },
   alerts: [],
 };
@@ -100,11 +126,14 @@ if (fs.existsSync(dbFile)) {
   } catch (_) {}
 }
 const backup = newestBackup();
+stats.backup.count = backup.count || 0;
+stats.backup.totalBytes = backup.totalBytes || 0;
 if (backup.found) {
   stats.backup.found = true;
   stats.backup.file = backup.file;
   stats.backup.ageHours = Math.round(backup.ageHours * 10) / 10;
 }
+stats.disk = diskUsage();
 
 const total = stats.site.bytes + stats.data.bytes;
 stats.totalBytes = total;
@@ -117,6 +146,12 @@ if (!stats.backup.found) {
 } else if (stats.backup.ageHours > ALERT_BACKUP_HOURS) {
   stats.alerts.push(`最近备份已 ${stats.backup.ageHours}h，超过 ${ALERT_BACKUP_HOURS}h 阈值`);
 }
+if (stats.disk.freeBytes !== null && stats.disk.freeBytes < ALERT_DISK_FREE) {
+  stats.alerts.push(`磁盘剩余空间不足: ${formatBytes(stats.disk.freeBytes)} < ${formatBytes(ALERT_DISK_FREE)}（${stats.disk.path}，已用 ${stats.disk.usedPercent}%）`);
+}
+if (stats.backup.totalBytes > ALERT_BACKUP_TOTAL) {
+  stats.alerts.push(`备份目录累计 ${formatBytes(stats.backup.totalBytes)}（${stats.backup.count} 份）> ${formatBytes(ALERT_BACKUP_TOTAL)}`);
+}
 
 stats.alerts = stats.alerts.slice(0, 20);
 
@@ -128,7 +163,8 @@ if (REPORT_JSON) {
   console.log('  数据目录      : ' + (stats.data.exists ? DATA + '  ' + formatBytes(stats.data.bytes) : DATA + '（不存在）'));
   console.log('  站点+数据总计 : ' + formatBytes(total));
   if (stats.db.file) console.log('  SQLite         : ' + stats.db.file + '  ' + formatBytes(stats.db.bytes) + (stats.db.walBytes ? '（WAL ' + formatBytes(stats.db.walBytes) + '）' : ''));
-  if (stats.backup.found) console.log('  最近备份       : ' + stats.backup.file + '  ' + stats.backup.ageHours + 'h 前');
+  if (stats.disk.freeBytes !== null) console.log('  磁盘余量       : ' + stats.disk.path + '  ' + formatBytes(stats.disk.freeBytes) + ' 可用 / ' + formatBytes(stats.disk.totalBytes) + '（已用 ' + stats.disk.usedPercent + '%）');
+  if (stats.backup.found) console.log('  最近备份       : ' + stats.backup.file + '  ' + stats.backup.ageHours + 'h 前（共 ' + stats.backup.count + ' 份 / ' + formatBytes(stats.backup.totalBytes) + '）');
   else console.log('  最近备份       : 未发现');
   if (stats.alerts.length) {
     console.log('\n[ALERT] ' + stats.alerts.join('\n[ALERT] '));

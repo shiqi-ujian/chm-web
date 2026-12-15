@@ -509,22 +509,24 @@ function handleShare(req, res, urlPath) {
 function migrateDoc(id, visibility) {
   const priv = auth.privateDir(id);
   const pub = path.join(SITE_ROOT, 'd', id);
-  // 优先 rename（同文件系统 O(1) 原子移动，不复制几百 MB）；跨设备才回退 cpSync+rm。
+  const from = visibility === 'public' ? priv : pub;
+  const to = visibility === 'public' ? pub : priv;
+  // ⚠️ 必须先确认源目录存在：源不存在时旧逻辑仍会先 rm 目标，
+  // 对一篇已 public 的文档再次 POST visibility=public（或批量设为公开）会把
+  // site/d/<id>/ 整个删掉（2026-12-15 e7e805 事故）。源不在 = 无需迁移，直接返回，
+  // 绝不能删除目标目录。
+  if (!fs.existsSync(from)) return;
+  // 优先 rename（同文件系统 O(1) 原子移动），不复制几百 MB；跨设备才回退 cpSync+rm。
   // 之前用 cpSync 同步复制大文档（如 285MB）会长时间阻塞事件循环 → 页面"卡死"。
-  const move = (from, to) => {
-    fs.mkdirSync(path.dirname(to), { recursive: true });
-    if (fs.existsSync(to)) fs.rmSync(to, { recursive: true, force: true });
-    if (!fs.existsSync(from)) return;
-    try {
-      fs.renameSync(from, to);
-    } catch (e) {
-      if (e.code !== 'EXDEV') throw e;
-      fs.cpSync(from, to, { recursive: true });
-      fs.rmSync(from, { recursive: true, force: true });
-    }
-  };
-  if (visibility === 'public') move(priv, pub);
-  else move(pub, priv);
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  if (fs.existsSync(to)) fs.rmSync(to, { recursive: true, force: true });
+  try {
+    fs.renameSync(from, to);
+  } catch (e) {
+    if (e.code !== 'EXDEV') throw e;
+    fs.cpSync(from, to, { recursive: true });
+    fs.rmSync(from, { recursive: true, force: true });
+  }
 }
 
 /** 重建欢迎页（公开清单）+ _index.json + 全站聚合检索索引 */
@@ -876,7 +878,10 @@ function route(req, res) {
   } else if (req.method === 'POST' && /^\/api\/doc\/[^/]+\/visibility$/.test(urlPath)) {
     const id = decodeURIComponent(urlPath.split('/')[3]);
     handleJson(req, res, (b) => {
+      const prev = auth.getMeta(id);
       const meta = auth.setVisibility(id, b.visibility, currentUser(req));
+      // 可见性没变：不迁移、不重建壳，避免对同值调用做实体操作
+      if (prev && prev.visibility === meta.visibility) return { id, visibility: meta.visibility, unchanged: true };
       migrateDoc(id, meta.visibility);   // 公开⇄私有实体迁移
       // 可见性切换后重建阅读壳，保证 URL 前缀与所在区一致：
       //   转私有 → /p/<id>/ 绝对前缀；转公开 → 相对链接（否则旧私有壳的 /p/ 前缀

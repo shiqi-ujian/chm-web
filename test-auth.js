@@ -162,6 +162,16 @@ async function main() {
   ok('owner set public 200', visPub.st === 200, String(visPub.st));
   ok('after public: /d/ 200 (migrated)', (await get('/d/' + idB + '/')) === 200);
   ok('after public: entity left private/', !fs.existsSync(path.join(DATA, 'private', idB)));
+
+  // 回归（2026-12-16）：已经 public 的文档再设 public（批量按钮/重试会发同值）不得删掉实体目录
+  {
+    const pubDir = path.join(SITE, 'd', idB);
+    ok('before repeat public: entity exists', fs.existsSync(path.join(pubDir, 'index.html')));
+    const visPubAgain = await json('POST', '/api/doc/' + idB + '/visibility', { visibility: 'public' }, { 'X-User-Token': tok });
+    ok('repeat public 200 + unchanged flag', visPubAgain.st === 200 && visPubAgain.body.unchanged === true, JSON.stringify(visPubAgain.body));
+    ok('repeat public keeps /d/ 200', (await get('/d/' + idB + '/')) === 200);
+    ok('repeat public keeps entity files', fs.existsSync(path.join(pubDir, 'index.html')));
+  }
   // 转公开后壳必须重建为相对链接（此前 idB 是私有上传的，壳带 /p/ 前缀；不重建则公开页 403/404）
   {
     const pubShell = await raw('/d/' + idB + '/');
@@ -173,6 +183,13 @@ async function main() {
   }
   const visPriv = await json('POST', '/api/doc/' + idB + '/visibility', { visibility: 'private' }, { 'X-User-Token': tok });
   ok('owner set private 200', visPriv.st === 200, String(visPriv.st));
+  {
+    const privDir = path.join(DATA, 'private', idB);
+    const visPrivAgain = await json('POST', '/api/doc/' + idB + '/visibility', { visibility: 'private' }, { 'X-User-Token': tok });
+    ok('repeat private 200 + unchanged flag', visPrivAgain.st === 200 && visPrivAgain.body.unchanged === true, JSON.stringify(visPrivAgain.body));
+    ok('repeat private keeps /p/ owner 200', (await get('/p/' + idB + '/', tok)) === 200);
+    ok('repeat private keeps entity files', fs.existsSync(path.join(privDir, 'index.html')));
+  }
   ok('after private: /d/ 404', (await get('/d/' + idB + '/')) === 404);
   ok('after private: /p/ anon 403', (await get('/p/' + idB + '/')) === 403);
   ok('after private: /p/ owner 200', (await get('/p/' + idB + '/', tok)) === 200);
