@@ -601,6 +601,35 @@ function handleSiteExport(req, res) {
   res.end(r.zip);
 }
 
+/** 导出前体积预检（2026-12-16）：只统计选中目录体积，不生成 zip；供前端提前提示/自动改走 GET。 */
+function exportPreflight(req, ids) {
+  const user = currentUser(req);
+  const seen = new Set();
+  const denied = [];
+  let totalBytes = 0;
+  let count = 0;
+  for (const id of ids) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const pub = path.join(SITE_ROOT, 'd', id);
+    if (fs.existsSync(pub) && fs.statSync(pub).isDirectory()) { totalBytes += dirBytes(pub); count++; continue; }
+    const priv = auth.privateDir(id);
+    if (fs.existsSync(priv) && fs.statSync(priv).isDirectory()) {
+      const meta = auth.getMeta(id);
+      if ((user && meta && meta.owner === user) || (EXPORT_TOKEN && authorized(req, EXPORT_TOKEN))) { totalBytes += dirBytes(priv); count++; }
+      else denied.push(id);
+    }
+  }
+  return {
+    ok: true, count, totalBytes, denied,
+    postMaxBytes: EXPORT_JSON_MAX_BYTES,
+    getMaxBytes: EXPORT_MAX_BYTES,
+    siteMaxBytes: EXPORT_SITE_MAX_BYTES,
+    postAllowed: totalBytes <= EXPORT_JSON_MAX_BYTES,
+    getAllowed: totalBytes <= EXPORT_MAX_BYTES,
+  };
+}
+
 /** 打包"选中若干文档"为独立静态子站 zip 下载（批量导出/私密部署的核心） */
 function handleExportDocs(req, res) {
   // 限流
@@ -746,6 +775,19 @@ function route(req, res) {
     // 注册人机校验：取一个一次性算术题
     const ip = (req.socket && req.socket.remoteAddress) || 'unknown';
     sendJSON(res, 200, createAuthChallenge('auth:' + ip));
+  } else if (req.method === 'GET' && urlPath === '/api/config') {
+    // 公开只读的上限配置（2026-12-16）：前端在选文件 / 导出前显示并预检。
+    sendJSON(res, 200, {
+      limits: {
+        maxUploadBytes: MAX_BYTES,
+        exportMaxBytes: EXPORT_MAX_BYTES,
+        exportJsonMaxBytes: EXPORT_JSON_MAX_BYTES,
+        exportSiteMaxBytes: EXPORT_SITE_MAX_BYTES,
+        maxUserBytes: Number(process.env.MAX_USER_BYTES) || 0,
+        maxUserDocs: Number(process.env.MAX_USER_DOCS) || 0,
+        maxGlobalBytes: Number(process.env.MAX_GLOBAL_BYTES) || 0,
+      },
+    });
   } else if (req.method === 'POST' && urlPath === '/api/register') {
     if (limited(rateLimits.auth, 'auth:' + ((req.socket && req.socket.remoteAddress) || 'unknown'), res)) return;
     handleJson(req, res, (b) => {
@@ -948,6 +990,11 @@ function route(req, res) {
     handleUpload(req, res);
   } else if (req.method === 'GET' && urlPath === '/site-export.zip') {
     handleSiteExport(req, res);
+  } else if (req.method === 'GET' && urlPath === '/api/export-preflight') {
+    // 导出前预检（只读）：与导出共用限流预算
+    if (limited(rateLimits.export, 'exp:' + ((req.socket && req.socket.remoteAddress) || 'unknown'), res)) return;
+    const pIds = (u.searchParams.get('ids') || '').split(',').map((s) => s.trim()).filter(Boolean);
+    sendJSON(res, 200, exportPreflight(req, pIds));
   } else if (req.method === 'GET' && urlPath === '/api/export-docs') {
     handleExportDocs(req, res);
   } else if (req.method === 'POST' && urlPath === '/api/export-docs') {

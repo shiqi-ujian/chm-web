@@ -100,9 +100,19 @@ async function main() {
   const tokA = await login(A, 'lima');
   ok('A: 注册/登录拿到 token', !!tokA);
 
+  // ---- 2026-12-16：/api/config 与导出预检 ----
+  const cfgA = await get(A, '/api/config');
+  let cfgAj = {}; try { cfgAj = JSON.parse(cfgA.body); } catch (_) {}
+  ok('A: /api/config exposes upload limit', cfgA.st === 200 && cfgAj.limits && cfgAj.limits.maxUploadBytes === 2 * 1024 * 1024, JSON.stringify(cfgAj).slice(0, 160));
+  ok('A: /api/config exposes export limits', !!cfgAj.limits && cfgAj.limits.exportJsonMaxBytes === 4 * 1024 * 1024 && cfgAj.limits.exportMaxBytes === 4 * 1024 * 1024, '');
+
   const upOk = await upload(A, tokA, { filename: 'limit-a.chm' });
   ok('A: 限内上传 200', upOk.st === 200 && upOk.body.ok === true, 'st=' + upOk.st + ' ' + JSON.stringify(upOk.body).slice(0, 80));
   const id = upOk.body.id;
+  const preA = await get(A, '/api/export-preflight?ids=' + encodeURIComponent(id));
+  let preAj = {}; try { preAj = JSON.parse(preA.body); } catch (_) {}
+  ok('A: export-preflight 200 + counts', preA.st === 200 && preAj.ok === true && preAj.count === 1 && preAj.totalBytes > 0, JSON.stringify(preAj).slice(0, 200));
+  ok('A: export-preflight allows POST+GET under caps', preAj.postAllowed === true && preAj.getAllowed === true && preAj.postMaxBytes === 4 * 1024 * 1024, '');
 
   const upBigA = await upload(A, tokA, { padBytes: 3 * 1024 * 1024, filename: 'limit-big.chm' });
   ok('A: 超 MAX_BYTES 上传 413', upBigA.st === 413, 'st=' + upBigA.st);
@@ -127,6 +137,11 @@ async function main() {
   const siteBig = await get(B, '/site-export.zip');
   ok('B: 整站导出超限 413', siteBig.st === 413, 'st=' + siteBig.st);
   ok('B: 整站 413 提示 rsync/scp', /rsync\/scp/.test(siteBig.body), siteBig.body.slice(-90));
+
+  const preB = await get(B, '/api/export-preflight?ids=' + encodeURIComponent(id));
+  let preBj = {}; try { preBj = JSON.parse(preB.body); } catch (_) {}
+  ok('B: export-preflight counts > 64KB', preB.st === 200 && preBj.totalBytes > 64 * 1024, String(preBj.totalBytes));
+  ok('B: export-preflight blocks POST+GET over caps', preBj.postAllowed === false && preBj.getAllowed === false, JSON.stringify(preBj).slice(0, 200));
 
   srvA.kill(); srvB.kill();
   await sleep(300);
