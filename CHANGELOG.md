@@ -2,6 +2,31 @@
 
 > 由 agent 在每次反馈修复发布后维护（来源：QQ 群收集表 / 问题反馈入口）。最新在上。
 
+## 2026-12-16
+
+### 紧急维护：公开文档被「设为公开」删目录的修复 + 磁盘/备份护栏
+
+- **修复公开文档被同值 `visibility` 调用删掉实体目录（数据丢失）**：`migrateDoc()` 原先在
+  `visibility === 'public'` 时先 `rmSync(site/d/<id>)`，再发现 `data/private/<id>` 没有源目录
+  直接返回。对已公开文档再次发 `{visibility:'public'}`（批量「设为公开」会这样）→ 目录消失、
+  meta 还在。12-15 的 `无限流trpg正式版3-25-2-e7e805` 和 11-17 的 `e5072a_help-4b9d17` 因此
+  丢失实体（无法恢复，需上传者重传）。现在：`migrateDoc` 先确认源目录存在才做迁移；接口层
+  visibility 未变化时直接返回 `unchanged: true`，不迁移不重建壳。
+- **磁盘 99% 应急**：删除最旧 3 份备份（12-02/03/04）→ 释放约 4.6GB（459MB → 5.1GB）。
+- **备份脚本空间护栏**：`backup.sh` 开写前按「最近一份 ×1.2 + CHM_BACKUP_MIN_FREE_BYTES」判断
+  空间，不足先删最旧（至少留 1 份）；生产 wrapper 设 `CHM_BACKUP_KEEP=10`、最小余量 5GiB。
+- **修复快照版 backup.sh 会漏私密文档**：原 staging 只放了 `app.db` → 漏掉 `private/` 等；
+  改为 `cp -al` 硬链接整个 DATA 树后再用 SQLite 在线快照替换 `app.db`（装配前在 /tmp 做过
+  临时目录实测）。
+- **服务器装配**：`/root/backup.sh` 换成调用 `/root/app/.deploy-tools/backup.sh` 的 wrapper；
+  实跑新备份 `chm-web-20261216-002437.tar.gz` 成功，快照 `integrity_check=ok`、`meta=67`、
+  `users=69`，archive 含 `data/private/` 与 `app.db`；现 10 份 / 16.4GiB，盘 83% 用、余 6.4GB。
+- **告警补盲区**：`storage-report.js` 增加磁盘 `freeBytes`（<4GiB 告警）与备份总量
+  （>20GiB 告警）/count；`test-ops-tools.js` 增补磁盘余量、备份总量正反向用例；`test-auth.js`
+  增补同值重复 public/private 不丢实体的回归。按 CI 流程 20 项全过。
+- **未完成**：`ALERT_WEBHOOK_URL` 仍未配置（告警只写日志，无外发通知）；丢失的 2 篇文档
+  本轮未恢复（备份早于上传，无可用源）。
+
 ## 2026-09-29
 
 ### 第二批：上传上限提高 + 导出 OOM 护栏（同日）

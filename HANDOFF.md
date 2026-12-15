@@ -67,7 +67,7 @@
 ### M6 — 阿里云生产迁移 ✅ 已完成
 - **生产环境已从 Railway 迁移到阿里云服务器，线上已搭好。**
 - **部署方式**：`push 到 main → GitHub → 阿里云自动拉取 / 触发部署`，链路已验证。
-- **运维脚本**：`.deploy-tools/` 包含 `deploy.sh`（阿里云部署）、`backup.sh`（每日备份保留 14 份）、`chm-web.service`（systemd 示例）、`ssh-run.js`（SSH 助手）。
+- **运维脚本**：`.deploy-tools/` 包含 `deploy.sh`（阿里云部署）、`backup.sh`（每日快照备份；生产 wrapper 设保留 10 份 + 5GiB 最小磁盘余量）、`chm-web.service`（systemd 示例）、`ssh-run.js`（SSH 助手）。
 - **持久化**：数据在 `/var/chm-web/data`（站点 `site/` + 数据 `data/`），重启不丢上传/账号/私密文档。
 - **线上入口**：`<你的域名/IP>` 或 `<服务器公网地址>`（敏感信息不入库，README/HANDOFF 均用占位符）。
 
