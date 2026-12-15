@@ -27,6 +27,29 @@
 - **未完成**：`ALERT_WEBHOOK_URL` 仍未配置（告警只写日志，无外发通知）；丢失的 2 篇文档
   本轮未恢复（备份早于上传，无可用源）。
 
+### 上限提示 UI：上传前提示 + 导出预检自动切换
+
+- 新增 `GET /api/config`（公开只读）：前端动态读取 `maxUploadBytes` / `exportMaxBytes` /
+  `exportJsonMaxBytes` / `exportSiteMaxBytes` 等上限。上传页现在显示「单个 .chm 最大 200 MB」，
+  并提醒解包后占用可能更大；「我的文档」显示页面打包 60 MB / 直接下载 150 MB 的说明。
+- 上传页选文件时按 `file.size` 预检：超限文件不进列表、不发起上传，并显示实测大小；已选列表
+  也显示每个文件大小。`xhr.status===413` 且响应不是 JSON（nginx 层）时，不再显示「未知错误」，
+  而是提示「文件过大：超过单个 .chm 上限 200 MB」。
+- 新增 `GET /api/export-preflight?ids=...`（与导出共用限流）：按解包后的目录体积返回
+  `count/totalBytes/postAllowed/getAllowed/postMaxBytes/getMaxBytes`，不生成 zip。
+  「我的文档」的批量导出和上传页的「打包成 zip」都先调预检：POST 超 60 MB 但 ≤150 MB 时
+  **自动改走 GET 直接下载**；>150 MB 时直接提示总大小并让分批；POST 仍遇到 413 时也会兜底走 GET。
+- **顺带修复一个 8-20 起潜伏的页面脚本 bug**：`1f39306` 把 `function batchExport(){` 函数头
+  弄丢、`manageShare` 又少一个右花括号（花括号被后面的函数体巧合闭合成合法语法，语法检查抓不到）。
+  结果「导出选中」按钮调不到函数、点「管理分享链接」还会顺带走到批量导出逻辑。
+  已补回 `batchExport` 函数与 `manageShare` 的 `}`。
+- 新增 `test-pages.js`：对 landing.build 生成的全部页面内联 `<script>` 做语法解析，并断言
+  上限提示、`/api/config`、`/api/export-preflight`、`function batchExport(){` 等关键点存在；
+  接入 `npm test` 与 GitHub Actions。本地按 CI 流程 20 项 + test-pages 全过。
+- 线上验证：`/api/config` 返回 200；upload.html 动态文案显示「单个 .chm 最大 200 MB」；
+  preflight 对 141.5 MiB 的《无限TRPG核心规则RM2.5新年贺岁篇》返回 postAllowed=false /
+  getAllowed=true（自动 GET），对 153.6 MiB 的《无限流TRPG正式版3.25(2)》两者 false（提示分批）。
+
 ## 2026-09-29
 
 ### 第二批：上传上限提高 + 导出 OOM 护栏（同日）
