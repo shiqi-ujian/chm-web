@@ -50,6 +50,30 @@
   preflight 对 141.5 MiB 的《无限TRPG核心规则RM2.5新年贺岁篇》返回 postAllowed=false /
   getAllowed=true（自动 GET），对 153.6 MiB 的《无限流TRPG正式版3.25(2)》两者 false（提示分批）。
 
+### 导出流式化：GET 不再内存拼 zip，上限 150 MiB → 4 GiB
+
+- 新增 `src/lib/zip-stream.js`：逐文件 `createReadStream → Transform(增量 CRC) → zlib.createDeflateRaw`
+  → **data descriptor**；中央目录最后写。条目数 ≥65,535 时写 **Zip64 EOCD**（站点已有 64,975 个
+  文件、私有区 92,749 个文件，旧 16 位 count 马上/已经溢出）。
+- 新增 `exportDocsStream` / `exportDocDirsStream` / `exportSiteStream`；`GET /api/export-docs` 与
+  `/site-export.zip` 切为流式响应（chunked、无 Content-Length）。旧 `exportDocs` 等同步函数保留
+  给 CLI / 单元测试。
+- GET 导出支持**私有文档**（owner / EXPORT_TOKEN 校验，走 exportDocDirsStream）；抽出公共
+  `buildExportDirs`；修 `ids` 非空但全部无效时 `exportDocs` 退化成「全选」、会误打包整站公开
+  文档的 bug。
+- 默认上限：`EXPORT_MAX_BYTES` / `EXPORT_SITE_MAX_BYTES` 150 MiB → **4 GiB**；
+  `EXPORT_JSON_MAX_BYTES`（POST base64 旧路径）仍 60 MiB，仅兼容旧客户端。新增
+  `MAX_CONCURRENT_STREAM_EXPORTS=2`，流式导出并发超限回 429。
+- 前端：预检 `getAllowed` 后**统一走 GET 直下**（不再 POST base64），上传页 / 我的文档文案
+  变成「单次导出上限 4 GB」；`fmtLimit`/`fmtSize` 支持 GB。
+- 测试：新增 `test-zip-stream.js`（流式 zip 内容/CRC、exportDocsStream、exportSiteStream、
+  65,536 条 Zip64、7z t 验证）；`test-auth` 增私有文档 GET 导出 owner 200 / 匿名 403；
+  `package.json` 与 GitHub Actions 已接入。
+- 线上验证：GET 导出 161,035,193B 的《无限流TRPG正式版3.25(2)》→ 15,204,434B zip / 3.4s /
+  1579 文件；176,979,958B 的 Pathfinder → 64,386,867B / 11.9s / 2670 文件；本地 `7z t` 两包
+  全 `Everything is Ok`。两次导出后进程 VmHWM 都是 529,504 kB（未观察到增长）；cgroup
+  MemoryPeak 558.8→587.7MB、MemoryCurrent 升高来自页缓存。
+
 ## 2026-09-29
 
 ### 第二批：上传上限提高 + 导出 OOM 护栏（同日）
