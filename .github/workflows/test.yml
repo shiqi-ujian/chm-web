@@ -45,6 +45,7 @@ jobs:
           node test-ops-tools.js
           node test-share-mgmt.js samples/7-zip.chm
           node test-pages.js
+          node test-zip-stream.js
 
       # 全站导出冒烟（生成 site-export.zip 验证打包链路）
       - name: Export smoke

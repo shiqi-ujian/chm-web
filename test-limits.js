@@ -2,7 +2,8 @@
 // test-limits.js — 上传/导出体积护栏自测（2026-09-29 新增）
 //   A) 放宽实例：上传限内 200、导出 POST/GET 正常出 zip（正向路径不能被护栏误伤）
 //   B) 严格实例：超限时返回 413 且文案里带上限数字（上传 / 批量导出 / 整站导出三条路）
-// 说明：护栏的意义是防 OOM —— 导出 zip 目前在内存里拼装，实测峰值 ≈ 输入体积 ×3~4。
+// 说明：POST 导出仍走内存 zip（60MiB 上限）；GET 导出自 2026-12-16 已流式化。
+// 本测试用很小的 env 上限验证预检/413 逻辑不被流式改版误伤。
 const { spawn } = require('child_process');
 const http = require('http');
 const path = require('path');

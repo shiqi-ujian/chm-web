@@ -16,11 +16,14 @@ const CRC_TABLE = (() => {
   return t;
 })();
 
-function crc32(buf) {
-  let crc = 0xFFFFFFFF;
-  for (let i = 0; i < buf.length; i++) crc = CRC_TABLE[(crc ^ buf[i]) & 0xFF] ^ (crc >>> 8);
-  return (crc ^ 0xFFFFFFFF) >>> 0;
+/** 增量 CRC32：初值 0xFFFFFFFF，逐块 crc32Update，最后 crc32Final（流式 zip 用）。 */
+function crc32Update(crc, buf) {
+  let c = crc;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+  return c >>> 0;
 }
+function crc32Final(crc) { return (crc ^ 0xFFFFFFFF) >>> 0; }
+function crc32(buf) { return crc32Final(crc32Update(0xFFFFFFFF, buf)); }
 
 function dosDateTime(d) {
   d = d || new Date();
@@ -103,4 +106,4 @@ function crc32Hex(buf) {
   return (function () { const c = crc32(buf); return ('00000000' + c.toString(16)).slice(-8); })();
 }
 
-module.exports = { zip, crc32 };
+module.exports = { zip, crc32, crc32Update, crc32Final, dosDateTime };

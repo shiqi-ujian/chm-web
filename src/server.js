@@ -8,7 +8,8 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const { processUpload, UploadError, cleanupTmp, rebuildPrivateShells, rebuildDocShell, rebuildStalePublicShells } = require('./lib/upload');
 const landing = require('./lib/landing');
-const { exportSite, exportDocs, exportDocDirs } = require('./lib/site-export');
+const { exportSite, exportDocs, exportDocDirs, exportSiteStream, exportDocsStream, exportDocDirsStream } = require('./lib/site-export');
+const { pipeline } = require('stream');
 const auth = require('./lib/auth');
 const dbm = require('./lib/db');
 const { QuotaError, SlidingWindow, initQuota, checkUploadQuota, releaseQuota, globalUsage, usageOf, reconcileUsage } = require('./lib/quota');
@@ -75,14 +76,14 @@ const MAX_BYTES = Number(process.env.MAX_BYTES) || 80 * 1024 * 1024;
 // multipart 表单自身的开销（boundary + 字段），比文件本体略大，给一点余量
 const MULTIPART_OVERHEAD = 64 * 1024;
 
-// —— 导出内存护栏（2026-09-29 加）——
-// 背景：zip 目前是**整包在内存里拼**（src/lib/zip.js 的 Buffer.concat），实测单文档导出
-// 峰值 RSS ≈ 输入体积的 3~4 倍；POST 路径还要 `zip.toString('base64')` + JSON.stringify，
-// 再翻约 4 倍压缩包体积。9/5 与 9/27 两次 OOM 就是这么来的（nginx 日志实锤 9/5 是 POST /api/export-docs）。
-// 因此在构建 zip 之前先按输入体积拦一刀；要导出更大的集合，应先把 zip.js 改成流式写盘/写响应。
-const EXPORT_MAX_BYTES = Number(process.env.EXPORT_MAX_BYTES) || 150 * 1024 * 1024;
+// —— 导出护栏（2026-09-29 加，2026-12-16 流式化后更新）——
+// GET /api/export-docs 与 /site-export.zip 已改成逐文件流式 zip（src/lib/zip-stream.js）：
+// 峰值内存不再随整包体积线性增长，所以默认单次上限放宽到 4GiB（防极端请求/过长时间）。
+// POST 路径仍把整包 zip 转 base64 塞 JSON，因此保留 60MiB 上限，只当兼容旧客户端。
+const EXPORT_MAX_BYTES = Number(process.env.EXPORT_MAX_BYTES) || 4 * 1024 * 1024 * 1024;
 const EXPORT_JSON_MAX_BYTES = Number(process.env.EXPORT_JSON_MAX_BYTES) || 60 * 1024 * 1024;
-const EXPORT_SITE_MAX_BYTES = Number(process.env.EXPORT_SITE_MAX_BYTES) || 150 * 1024 * 1024;
+const EXPORT_SITE_MAX_BYTES = Number(process.env.EXPORT_SITE_MAX_BYTES) || 4 * 1024 * 1024 * 1024;
+const MAX_CONCURRENT_STREAM_EXPORTS = Number(process.env.MAX_CONCURRENT_EXPORTS) || 2;
 
 /** 体积可读化：小于 10MB 显示一位小数，避免小体积被 toFixed(0) 显示成 0MB */
 function fmtMB(bytes) {
@@ -98,7 +99,7 @@ function uploadTooLargeMsg() {
 /** 导出超限的统一文案：给出实测体积、上限与替代做法 */
 function exportTooLargeMsg(bytes, cap, hint) {
   return '导出体积过大：选中内容约 ' + fmtMB(bytes) + '，超过当前上限 ' + fmtMB(cap)
-    + '（zip 目前在内存里拼装，超限会打爆服务器内存）。' + hint;
+    + '。' + hint;
 }
 
 /** 一组导出目录的体积合计（用于导出前的护栏判断） */
@@ -568,7 +569,33 @@ function ensureSeed() {
   } catch (e) { console.error('seed failed', e); }
 }
 
-/** 打包整站为 zip 下载 */
+// —— 流式导出（2026-12-16）——
+let activeStreamExports = 0;
+
+/** 把 zip 流写到 HTTP 响应：启动并发计数；客户端断开时 pipeline 会销毁 stream 并回收计数。 */
+function streamZipResponse(res, filename, stream) {
+  if (activeStreamExports >= MAX_CONCURRENT_STREAM_EXPORTS) {
+    try { stream.destroy(); } catch (_) {}
+    sendJSON(res, 429, { ok: false, error: '当前导出任务较多，请稍后重试' });
+    return;
+  }
+  activeStreamExports++;
+  let released = false;
+  const release = () => { if (released) return; released = true; activeStreamExports = Math.max(0, activeStreamExports - 1); };
+  try {
+    res.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': 'attachment; filename="' + filename + '"',
+      'Cache-Control': 'no-store',
+    });
+    pipeline(stream, res, (err) => {
+      release();
+      if (err && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') console.error('[export-stream] ' + ((err && err.message) || err));
+    });
+  } catch (e) { release(); try { stream.destroy(); } catch (_) {} throw e; }
+}
+
+/** 打包整站为 zip 下载（2026-12-16 改成流式，不再把整站 Buffer 拼在内存） */
 function handleSiteExport(req, res) {
   // 限流
   if (limited(rateLimits.export, 'exp:' + ((req.socket && req.socket.remoteAddress) || 'unknown'), res)) return;
@@ -581,7 +608,6 @@ function handleSiteExport(req, res) {
     else if (currentUser(req)) { /* 登录用户放行 */ }
     else { deny(req, res); return; }
   }
-  // 内存护栏：整站 zip 在内存里拼装，输入体积 ×3~4 就是峰值 RSS（620MB 站点 → 约 2GB）
   const siteBytes = dirBytes(SITE_ROOT);
   if (siteBytes > EXPORT_SITE_MAX_BYTES) {
     sendJSON(res, 413, {
@@ -591,14 +617,8 @@ function handleSiteExport(req, res) {
     });
     return;
   }
-  const r = exportSite({ siteRoot: SITE_ROOT });
-  const name = 'chm-web-site-' + Date.now() + '.zip';
-  res.writeHead(200, {
-    'Content-Type': 'application/zip',
-    'Content-Length': r.zip.length,
-    'Content-Disposition': 'attachment; filename="' + name + '"',
-  });
-  res.end(r.zip);
+  const r = exportSiteStream({ siteRoot: SITE_ROOT });
+  streamZipResponse(res, 'chm-web-site-' + Date.now() + '.zip', r.stream);
 }
 
 /** 导出前体积预检（2026-12-16）：只统计选中目录体积，不生成 zip；供前端提前提示/自动改走 GET。 */
@@ -630,7 +650,35 @@ function exportPreflight(req, ids) {
   };
 }
 
-/** 打包"选中若干文档"为独立静态子站 zip 下载（批量导出/私密部署的核心） */
+/** 为 ids 解析导出目录：公开区 + 本人私有的；私有需 owner 或 EXPORT_TOKEN（2026-12-16 抽出，GET/POST 共用）。 */
+function buildExportDirs(req, ids) {
+  const user = currentUser(req);
+  const dirs = [];
+  const seen = new Set();
+  for (const id of ids) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const meta = auth.getMeta(id);
+    const pub = path.join(SITE_ROOT, 'd', id);
+    if (fs.existsSync(pub) && fs.statSync(pub).isDirectory()) {
+      dirs.push({ dir: pub, rel: 'd/' + String(id).replace(/\\/g, '/').replace(/^\/+/, ''), name: (meta && meta.name) || id });
+      continue;
+    }
+    const priv = auth.privateDir(id);
+    if (fs.existsSync(priv) && fs.statSync(priv).isDirectory()) {
+      // 私有文档：登录用户须为 owner；服务方 EXPORT_TOKEN 显式配置后才可放行。
+      // 注意：EXPORT_TOKEN 为空时 authorized() 恒返回 true（"未配置不锁"的通用设计），
+      // 私有导出绝不能走该放行——否则任何匿名者都能打包下载私有文档（绕过 /p/ ACL）。
+      if (!(user && meta && meta.owner === user) && !(EXPORT_TOKEN && authorized(req, EXPORT_TOKEN))) {
+        throw new auth.AuthError('无权导出私有文档：' + id, 403);
+      }
+      dirs.push({ dir: priv, rel: 'p/' + String(id).replace(/\\/g, '/').replace(/^\/+/, ''), name: (meta && meta.name) || id });
+    }
+  }
+  return dirs;
+}
+
+/** 打包"选中若干文档"为独立静态子站 zip 下载（批量导出/私密部署的核心；GET 已流式化） */
 function handleExportDocs(req, res) {
   // 限流
   if (limited(rateLimits.export, 'exp:' + ((req.socket && req.socket.remoteAddress) || 'unknown'), res)) return;
@@ -641,33 +689,12 @@ function handleExportDocs(req, res) {
     else { deny(req, res); return; }
   }
   const u = new URL(req.url, 'http://x');
-  // 新：支持 POST JSON { ids }，用于上传完直接打包（公开 + 自己的私有文档都可导出）
+  // POST JSON { ids }：旧客户端兼容路径，仍是整包 base64（内存），60MiB 上限不改。
   if (req.method === 'POST') {
     handleJson(req, res, async (b) => {
       const ids = Array.isArray(b && b.ids) ? b.ids.map(String).filter(Boolean) : [];
-      const user = currentUser(req);
-      const dirs = [];
-      for (const id of ids) {
-        const meta = auth.getMeta(id);
-        const pub = path.join(SITE_ROOT, 'd', id);
-        if (fs.existsSync(pub) && fs.statSync(pub).isDirectory()) {
-          dirs.push({ dir: pub, rel: 'd/' + String(id).replace(/\\/g, '/').replace(/^\/+/, ''), name: (meta && meta.name) || id });
-          continue;
-        }
-        const priv = auth.privateDir(id);
-        if (fs.existsSync(priv) && fs.statSync(priv).isDirectory()) {
-          // 私有文档：登录用户须为 owner；服务方 EXPORT_TOKEN 显式配置后才可放行。
-          // 注意：EXPORT_TOKEN 为空时 authorized() 恒返回 true（"未配置不锁"的通用设计），
-          // 私有导出绝不能走该放行——否则任何匿名者都能打包下载私有文档（绕过 /p/ ACL）。
-          if (!(user && meta && meta.owner === user) && !(EXPORT_TOKEN && authorized(req, EXPORT_TOKEN))) {
-            throw new auth.AuthError('无权导出私有文档：' + id, 403);
-          }
-          dirs.push({ dir: priv, rel: 'p/' + String(id).replace(/\\/g, '/').replace(/^\/+/, ''), name: (meta && meta.name) || id });
-        }
-      }
+      const dirs = buildExportDirs(req, ids);
       if (!dirs.length) throw new auth.AuthError('没有可导出的文档', 404);
-      // 内存护栏：POST 路径要把 zip 转 base64 塞进 JSON（压缩包体积 ×2.66 的字符串 + 一份序列化副本），
-      // 上限比二进制直出更紧；超出时提示改走 GET 直下（那里是 res.end(zip)）。
       const totalBytes = dirsBytes(dirs);
       if (totalBytes > EXPORT_JSON_MAX_BYTES) {
         throw new auth.AuthError(exportTooLargeMsg(totalBytes, EXPORT_JSON_MAX_BYTES,
@@ -675,28 +702,35 @@ function handleExportDocs(req, res) {
           + '（浏览器打开即下载），或分批导出。'), 413);
       }
       const r = exportDocDirs({
-        siteRoot: SITE_ROOT,
-        dataDir: DATA_DIR,
-        dirs,
+        siteRoot: SITE_ROOT, dataDir: DATA_DIR, dirs,
         title: (b && b.title) || (dirs.length > 1 ? '批量上传导出' : '单篇上传导出'),
       });
-      // handleJson 会把返回对象 JSON 序列化；zip 转 base64 交给前端下载
       return { zip: r.zip.toString('base64'), manifest: r.manifest, count: dirs.length };
     });
     return;
   }
-  const ids = (u.searchParams.get('ids') || '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  // 内存护栏：GET 直出二进制，仍按输入体积拦一刀（实测峰值 ≈ 输入 ×3~4）
-  let exportBytes = 0;
-  for (const id of ids) {
-    const pub = path.join(SITE_ROOT, 'd', id);
-    const priv = auth.privateDir(id);
-    if (fs.existsSync(pub)) exportBytes += dirBytes(pub);
-    else if (fs.existsSync(priv)) exportBytes += dirBytes(priv);
+
+  const ids = (u.searchParams.get('ids') || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (!ids.length) {
+    // 兼容旧语义：空 ids = 导出全部公开文档（流式）
+    const r = exportDocsStream({ siteRoot: SITE_ROOT, ids: [] });
+    if (r.manifest.totalBytes > EXPORT_MAX_BYTES) {
+      r.stream.destroy();
+      sendJSON(res, 413, { ok: false, error: exportTooLargeMsg(r.manifest.totalBytes, EXPORT_MAX_BYTES, '请分批导出。') });
+      return;
+    }
+    streamZipResponse(res, 'chm-web-docs-' + Date.now() + '.zip', r.stream);
+    return;
   }
+
+  let dirs;
+  try { dirs = buildExportDirs(req, ids); }
+  catch (e) {
+    if (e instanceof auth.AuthError) { sendJSON(res, e.status || 400, { ok: false, error: e.message }); return; }
+    throw e;
+  }
+  if (!dirs.length) { sendJSON(res, 404, { ok: false, error: '没有可导出的文档' }); return; }
+  const exportBytes = dirsBytes(dirs);
   if (exportBytes > EXPORT_MAX_BYTES) {
     sendJSON(res, 413, {
       ok: false,
@@ -705,14 +739,14 @@ function handleExportDocs(req, res) {
     });
     return;
   }
-  const r = exportDocs({ siteRoot: SITE_ROOT, ids });
-  const name = 'chm-web-docs-' + Date.now() + '.zip';
-  res.writeHead(200, {
-    'Content-Type': 'application/zip',
-    'Content-Length': r.zip.length,
-    'Content-Disposition': 'attachment; filename="' + name + '"',
-  });
-  res.end(r.zip);
+  const hasPrivate = dirs.some((d) => d.rel.startsWith('p/'));
+  if (hasPrivate) {
+    const r = exportDocDirsStream({ siteRoot: SITE_ROOT, dataDir: DATA_DIR, dirs, title: 'CHM 网页文档导出' });
+    streamZipResponse(res, 'chm-web-docs-' + Date.now() + '.zip', r.stream);
+    return;
+  }
+  const r = exportDocsStream({ siteRoot: SITE_ROOT, ids });
+  streamZipResponse(res, 'chm-web-docs-' + Date.now() + '.zip', r.stream);
 }
 
 /** 删除某文档（公开区 d/ 与私有区 private/）并释放配额；返回实际移除路径与体积 */

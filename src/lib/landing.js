@@ -644,10 +644,10 @@ const UPLOAD = page('上传 · CHM 网页', true, `
   function updateGate(){if(window.currentUser){work.style.display='';gate.style.display='none';}else{work.style.display='none';gate.style.display='';}}
   window.__onAuth=updateGate;loadMe();updateGate();
   var limitCfg={maxUploadBytes:0,exportJsonMaxBytes:0,exportMaxBytes:0};
-  function fmtLimit(n){n=+n||0;if(n>=1048576)return (Math.round(n/1048576*10)/10)+' MB';if(n>=1024)return (Math.round(n/1024*10)/10)+' KB';return n+' B';}
+  function fmtLimit(n){n=+n||0;if(n>=1073741824)return (Math.round(n/1073741824*100)/100)+' GB';if(n>=1048576)return (Math.round(n/1048576*10)/10)+' MB';if(n>=1024)return (Math.round(n/1024*10)/10)+' KB';return n+' B';}
   fetch('/api/config').then(function(r){return r.json();}).then(function(j){if(!j||!j.limits)return;limitCfg=j.limits;
     var el=document.getElementById('upLimitHint');if(el&&limitCfg.maxUploadBytes)el.textContent='单个 .chm 最大 '+fmtLimit(limitCfg.maxUploadBytes);
-    var eh=document.getElementById('expLimitHint');if(eh&&limitCfg.exportJsonMaxBytes)eh.textContent='导出前会先检查体积：页面打包上限 '+fmtLimit(limitCfg.exportJsonMaxBytes)+'，直接下载上限 '+fmtLimit(limitCfg.exportMaxBytes)+'；超出会提示分批。';
+    var eh=document.getElementById('expLimitHint');if(eh&&limitCfg.exportMaxBytes)eh.textContent='导出前会自动检查体积：单次导出上限 '+fmtLimit(limitCfg.exportMaxBytes)+'，超出会提示分批。';
   }).catch(function(){var el=document.getElementById('upLimitHint');if(el)el.textContent='单个 .chm 大小上限在提交时由服务器检查';});
   var file=document.getElementById('file'),drop=document.getElementById('drop'),go=document.getElementById('go'),msg=document.getElementById('msg');
   var all=[],seq=0,ok=[],fail=[],failFiles=[],okId=[];
@@ -656,15 +656,11 @@ const UPLOAD = page('上传 · CHM 网页', true, `
   function preflightExport(ids){return fetch('/api/export-preflight?ids='+encodeURIComponent(ids.join(','))).then(function(r){return r.json();});}
   function packZip(){if(!okId.length)return;var ids=okId.slice();if(packBtn)packBtn.disabled=true;
     preflightExport(ids).then(function(p){
-      if(!p||!p.ok){if(packBtn)packBtn.disabled=false;msg.innerHTML='<span class="err">导出检查失败：'+escS((p&&p.error)||'未知错误')+'</span>';return;}
-      if(!p.getAllowed){if(packBtn)packBtn.disabled=false;msg.innerHTML='<span class="err">导出体积过大：选中 '+p.count+' 篇，共 '+fmtLimit(p.totalBytes)+'，超过直接下载上限 '+fmtLimit(p.getMaxBytes)+'。请分批导出。</span>';return;}
-      if(!p.postAllowed){if(packBtn)packBtn.disabled=false;msg.innerHTML='<span class="ok">选中 '+p.count+' 篇共 '+fmtLimit(p.totalBytes)+'，超过页面打包上限 '+fmtLimit(p.postMaxBytes)+'，已改为直接下载。</span>';exportViaGet(ids);return;}
-      fetch('/api/export-docs',{method:'POST',headers:Object.assign({'Content-Type':'application/json'},userHeaders()),body:JSON.stringify({ids:ids,title:ids.length>1?'批量上传导出':'单篇上传导出'})}).then(function(r){return r.json().then(function(j){return {st:r.status,j:j};}).catch(function(){return {st:r.status,j:{}};});}).then(function(x){
-        if(packBtn)packBtn.disabled=false;
-        if(x.st===200&&x.j&&x.j.zip){var blob=new Blob([Uint8Array.from(atob(x.j.zip),function(c){return c.charCodeAt(0);})],{type:'application/zip'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='chm-web-docs-'+Date.now()+'.zip';document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);document.body.removeChild(a);},200);msg.innerHTML='<span class="ok">打包完成，已开始下载。</span>';}
-        else if(x.st===413&&p.getAllowed){msg.innerHTML='<span class="ok">打包接口返回 413，已改为直接下载（上限 '+fmtLimit(p.getMaxBytes)+'）。</span>';exportViaGet(ids);}
-        else{msg.innerHTML='<span class="err">打包失败：'+escS((x.j&&x.j.error)||('HTTP '+x.st))+'</span>';}
-      }).catch(function(e){if(packBtn)packBtn.disabled=false;msg.innerHTML='<span class="err">网络错误：'+escS(e.message)+'</span>';});
+      if(packBtn)packBtn.disabled=false;
+      if(!p||!p.ok){msg.innerHTML='<span class="err">导出检查失败：'+escS((p&&p.error)||'未知错误')+'</span>';return;}
+      if(!p.getAllowed){msg.innerHTML='<span class="err">导出体积过大：选中 '+p.count+' 篇，共 '+fmtLimit(p.totalBytes)+'，超过单次导出上限 '+fmtLimit(p.getMaxBytes)+'。请分批导出。</span>';return;}
+      msg.innerHTML='<span class="ok">开始下载 '+p.count+' 篇（约 '+fmtLimit(p.totalBytes)+'）…</span>';
+      exportViaGet(ids);
     }).catch(function(e){if(packBtn)packBtn.disabled=false;msg.innerHTML='<span class="err">网络错误：'+escS(e.message)+'</span>';});
   }
   function retryFailed(){if(!failFiles.length)return;var fs2=failFiles.slice();failFiles=[];if(retryBtn)retryBtn.style.display='none';runUploads(fs2);}
@@ -783,8 +779,8 @@ const MINE = page('我的文档 · CHM 网页', true, `
   var batchBar=document.getElementById('batchBar'),selCount=document.getElementById('selCount');
   var selected={};
   function updateBatchBar(){if(!batchBar)return;var n=Object.keys(selected).length;if(selCount)selCount.textContent=n;batchBar.style.display=n?'flex':'none';}
-  function fmtSize(b){b=+b||0;if(b>=1048576)return (b/1048576).toFixed(1)+' MB';if(b>=1024)return (b/1024).toFixed(1)+' KB';return b+' B';}
-  fetch('/api/config').then(function(r){return r.json();}).then(function(j){if(!j||!j.limits)return;var e=document.getElementById('exportLimitHint');if(e&&j.limits.exportJsonMaxBytes)e.textContent=' 导出前自动检查体积：页面打包上限 '+fmtSize(j.limits.exportJsonMaxBytes)+'，直接下载上限 '+fmtSize(j.limits.exportMaxBytes)+'，超出会提示分批。';}).catch(function(){});
+  function fmtSize(b){b=+b||0;if(b>=1073741824)return (b/1073741824).toFixed(2)+' GB';if(b>=1048576)return (b/1048576).toFixed(1)+' MB';if(b>=1024)return (b/1024).toFixed(1)+' KB';return b+' B';}
+  fetch('/api/config').then(function(r){return r.json();}).then(function(j){if(!j||!j.limits)return;var e=document.getElementById('exportLimitHint');if(e&&j.limits.exportMaxBytes)e.textContent=' 导出前自动检查体积：单次导出上限 '+fmtSize(j.limits.exportMaxBytes)+'，超出会提示分批。';}).catch(function(){});
   function loadUsage(){if(!window.currentUser||!window.fetch||!usageCard)return;fetch('/api/usage',{headers:userHeaders()}).then(function(r){return r.json();}).then(function(j){
     if(j&&j.usage&&usageCard){usageCard.style.display='';usageText.textContent=(j.usage.docs||0)+' 篇 / '+fmtSize(j.usage.bytes||0);}})
     .catch(function(){});}
@@ -860,13 +856,8 @@ const MINE = page('我的文档 · CHM 网页', true, `
     fetch('/api/export-preflight?ids='+encodeURIComponent(ids.join(','))).then(function(r){return r.json();}).then(function(p){
       if(be)be.disabled=false;
       if(!p||!p.ok){alert('导出检查失败：'+((p&&p.error)||'未知错误'));return;}
-      if(!p.getAllowed){alert('导出体积过大：选中 '+p.count+' 篇，共 '+fmtSize(p.totalBytes)+'，超过直接下载上限 '+fmtSize(p.getMaxBytes)+'。请分批导出（每次少选几篇）。');return;}
-      if(!p.postAllowed){alert('选中 '+p.count+' 篇共 '+fmtSize(p.totalBytes)+'，超过页面打包上限 '+fmtSize(p.postMaxBytes)+'，已改为直接下载（上限 '+fmtSize(p.getMaxBytes)+'）。');downloadExportGet(ids);return;}
-      fetch('/api/export-docs',{method:'POST',headers:Object.assign({'Content-Type':'application/json'},userHeaders()),body:JSON.stringify({ids:ids,title:'选中导出'})}).then(function(r){return r.json().then(function(j){return {st:r.status,j:j};}).catch(function(){return {st:r.status,j:{}};});}).then(function(x){
-        if(x.st===200&&x.j&&x.j.zip){var blob=new Blob([Uint8Array.from(atob(x.j.zip),function(c){return c.charCodeAt(0);})],{type:'application/zip'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='chm-web-docs-'+Date.now()+'.zip';document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);document.body.removeChild(a);},200);}
-        else if(x.st===413&&p.getAllowed){alert('打包接口返回 413，已改为直接下载（上限 '+fmtSize(p.getMaxBytes)+'）。');downloadExportGet(ids);}
-        else alert((x.j&&x.j.error)||('导出失败（HTTP '+x.st+'）'));
-      }).catch(function(e){alert('网络错误：'+e.message);});
+      if(!p.getAllowed){alert('导出体积过大：选中 '+p.count+' 篇，共 '+fmtSize(p.totalBytes)+'，超过单次导出上限 '+fmtSize(p.getMaxBytes)+'。请分批导出（每次少选几篇）。');return;}
+      downloadExportGet(ids);
     }).catch(function(e){if(be)be.disabled=false;alert('网络错误：'+e.message);});
   }
   function batchVis(vis){var ids=Object.keys(selected).filter(function(id){return selected[id];});if(!ids.length)return;var done=0;

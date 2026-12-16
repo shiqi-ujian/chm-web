@@ -5,6 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const { zip } = require('./zip');
+const { createZipReadable } = require('./zip-stream');
 
 // Files/dirs we exclude from the export (private stuff, metadata).
 const EXCLUDED = new Set([
@@ -115,7 +116,8 @@ function exportDocs({ siteRoot, ids, title, date }) {
 
   // 选中集合：取交集；空则不选 = 全选
   const want = new Set((ids || []).filter((i) => all.includes(i)));
-  const selected = (want.size ? all.filter((i) => want.has(i)) : all) || [];
+  // 2026-12-16：ids 非空但全部无效时不能误退化成“全选”（曾会把整站公开文档都打包）
+  const selected = (ids && ids.length) ? all.filter((i) => want.has(i)) : all;
 
   const manifest = {
     app: 'chm-web',
@@ -255,4 +257,104 @@ function aggregateSiteIndex(root, selected) {
   return { keywords, records };
 }
 
-module.exports = { exportSite, collectFiles, listDocFiles, listFilesUnder, listPublicDocIds, exportDocs, exportDocDirs, aggregateSiteIndex };
+
+/**
+ * exportDocs 的流式版（2026-12-16）：只保留文件路径清单，zip 字节由 createZipReadable 逐文件
+ * 流式写出；不再把全部文件读进内存。fields 与 exportDocs 的 manifest 语义一致。
+ */
+function exportDocsStream({ siteRoot, ids, title, date }) {
+  const root = path.resolve(siteRoot);
+  const stamp = date ? new Date(date) : new Date();
+  const all = listPublicDocIds(root);
+  const want = new Set((ids || []).filter((i) => all.includes(i)));
+  const selected = (ids && ids.length) ? all.filter((i) => want.has(i)) : all;
+
+  const manifest = {
+    app: 'chm-web', kind: 'doc-selection', title: title || 'CHM 网页文档导出',
+    createdAt: stamp.toISOString(), docs: selected, fileCount: 0, totalBytes: 0,
+  };
+  const entries = [];
+  for (const id of selected) {
+    for (const f of listDocFiles(root, id)) {
+      manifest.fileCount += 1; manifest.totalBytes += f.size;
+      entries.push({ name: f.name, file: f.full });
+    }
+  }
+  const landing = require('./landing');
+  const docs = selected.map((id) => ({ id, name: id, href: 'd/' + id + '/' }));
+  const htmlText = landing.LANDING_HTML.replace('__DOCS_JSON__', JSON.stringify(docs));
+  const htmlBuf = Buffer.from(htmlText, 'utf8');
+  entries.push({ name: 'index.html', data: htmlBuf });
+  manifest.fileCount += 1; manifest.totalBytes += htmlBuf.length;
+
+  const siteIdxBuf = Buffer.from(JSON.stringify(aggregateSiteIndex(root, selected)), 'utf8');
+  entries.push({ name: 'site-index.json', data: siteIdxBuf });
+  manifest.fileCount += 1; manifest.totalBytes += siteIdxBuf.length;
+
+  entries.unshift({ name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') });
+  return { stream: createZipReadable(entries), manifest, count: entries.length };
+}
+
+/** exportSite 的流式版（2026-12-16）：文件清单用 stat 尺寸，zip 逐文件流式输出。 */
+function exportSiteStream({ siteRoot, title, date }) {
+  const root = path.resolve(siteRoot);
+  const stamp = date ? new Date(date) : new Date();
+  const docIds = listPublicDocIds(root);
+  const filesList = collectFiles(root);
+  let totalBytes = 0;
+  for (const f of filesList) totalBytes += f.size;
+  const manifest = {
+    app: 'chm-web', title: title || 'CHM 网页导出站点', createdAt: stamp.toISOString(),
+    docs: docIds, fileCount: filesList.length, totalBytes,
+  };
+  const entries = filesList.map((f) => ({ name: f.name, file: f.full }));
+  entries.unshift({ name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') });
+  return { stream: createZipReadable(entries), manifest, count: entries.length };
+}
+
+/** exportDocDirs 的流式版（2026-12-16）：公开/私有混合目录都走磁盘路径，不整包进内存。 */
+function exportDocDirsStream({ siteRoot, dataDir, dirs, title, date }) {
+  const root = path.resolve(siteRoot);
+  const stamp = date ? new Date(date) : new Date();
+  const rels = [];
+  for (const dir of dirs || []) {
+    if (typeof dir === "string") rels.push({ dir, rel: dir, name: basename(dir) });
+    else if (dir && dir.dir) {
+      const rel = dir.rel || path.relative(root, path.resolve(dir.dir)).replace(/\\/g, "/");
+      rels.push({ dir: path.resolve(dir.dir), rel, name: dir.name || basename(dir.dir) });
+    }
+  }
+  const seen = new Set();
+  const valid = rels.filter((r) => {
+    if (!r.dir || seen.has(r.rel)) return false;
+    try { if (!fs.statSync(r.dir).isDirectory()) return false; } catch { return false; }
+    seen.add(r.rel);
+    return true;
+  });
+  const manifest = {
+    app: 'chm-web', kind: 'doc-dirs-export', title: title || 'CHM 网页文档导出',
+    createdAt: stamp.toISOString(), docs: valid.map((r) => r.rel), fileCount: 0, totalBytes: 0,
+  };
+  const entries = [];
+  for (const r of valid) {
+    for (const f of listFilesUnder(r.dir, r.rel)) {
+      manifest.fileCount += 1; manifest.totalBytes += f.size;
+      entries.push({ name: f.name, file: f.full });
+    }
+  }
+  const html = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(title || 'CHM 网页导出')}</title></head>
+<body style="margin:0;font-family:system-ui,sans-serif;background:#f3f5f7;color:#1f2937">
+<div style="max-width:720px;margin:40px auto;padding:0 16px">
+<h1>${escapeHtml(title || 'CHM 网页文档导出')}</h1>
+<p style="color:#6b7280">共 ${valid.length} 个目录</p>
+<ul>${valid.map((r) => `<li><a href="${escapeAttr(r.rel + '/index.html')}">${escapeHtml(r.name || r.rel)}</a></li>`).join('')}</ul>
+</div></body></html>`;
+  const htmlBuf = Buffer.from(html, 'utf8');
+  entries.push({ name: 'index.html', data: htmlBuf });
+  manifest.fileCount += 1; manifest.totalBytes += htmlBuf.length;
+  entries.unshift({ name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') });
+  return { stream: createZipReadable(entries), manifest, count: entries.length };
+}
+module.exports = { exportSite, collectFiles, listDocFiles, listFilesUnder, listPublicDocIds, exportDocs, exportDocDirs, aggregateSiteIndex, exportSiteStream, exportDocsStream, exportDocDirsStream };
