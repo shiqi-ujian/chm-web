@@ -260,6 +260,10 @@ async function main() {
     ok('anon export private doc 403', anonExp.st === 403, String(anonExp.st) + ' ' + (anonExp.body && anonExp.body.error || ''));
     const ownerExp = await json('POST', '/api/export-docs', { ids: [expId], title: 'x' }, { 'X-User-Token': tok });
     ok('owner export private doc 200', ownerExp.st === 200 && !!ownerExp.body.zip, String(ownerExp.st));
+    const anonGetExp = await raw('/api/export-docs?ids=' + encodeURIComponent(expId));
+    ok('anon GET export private doc 403', anonGetExp.st === 403, String(anonGetExp.st));
+    const ownerGetExp = await raw('/api/export-docs?ids=' + encodeURIComponent(expId), tok);
+    ok('owner GET export private doc 200 (stream)', ownerGetExp.st === 200 && ownerGetExp.body.length > 1000, String(ownerGetExp.st));
     await del('/api/doc/' + expId, { 'X-User-Token': tok });
   }
 

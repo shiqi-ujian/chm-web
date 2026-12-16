@@ -7,7 +7,7 @@ const zlib = require('zlib');
 const cp = require('child_process');
 const { createZipReadable } = require('./src/lib/zip-stream');
 const { crc32 } = require('./src/lib/zip');
-const { exportDocsStream, exportDocs } = require('./src/lib/site-export');
+const { exportDocsStream, exportDocs, exportSiteStream } = require('./src/lib/site-export');
 
 let pass = true;
 const ok = (n, c, x) => { console.log((c ? 'OK  ' : 'FAIL') + ' ' + n + (x ? '  [' + x + ']' : '')); if (!c) pass = false; };
@@ -107,6 +107,14 @@ function find7z() {
     const noneS = exportDocsStream({ siteRoot: path.join(__dirname, 'docs'), ids: ['no-such-doc-xyz'] });
     ok('exportDocsStream invalid-only manifest empty', noneS.manifest.docs.length === 0);
     noneS.stream.destroy();
+
+    // 3b) exportSiteStream（整站流式）能出 zip 且含 manifest / 文档
+    const ss = exportSiteStream({ siteRoot: path.join(__dirname, 'docs') });
+    const siteZip = await readAll(ss.stream);
+    const sz = parseZip(siteZip);
+    ok('exportSiteStream has manifest', !!sz.entries['manifest.json']);
+    ok('exportSiteStream includes 7-zip doc', !!sz.entries['d/7-zip/index.html']);
+    ok('exportSiteStream manifest parses', JSON.parse(sz.entries['manifest.json'].toString()).docs.includes('7-zip'));
 
     // 4) Zip64: 65,536 entries (> 16-bit EOCD count limit)
     const bigEntries = new Array(65536);
